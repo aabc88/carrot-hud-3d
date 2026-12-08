@@ -60,6 +60,8 @@ class CanSurroundObjectFusion {
         }
 
         val leftIsYellow = (frame.ego.leftLaneLine / 10) == 2
+        val rightIsHardBarrier = frame.ego.rightLaneLine > 0 &&
+            ((frame.ego.rightLaneLine / 10) == 2 || (frame.ego.rightLaneLine % 10) in listOf(3, 8))
 
         // 1. Match fresh CAN stockDisplayIcons onto existing radar/vision tracks to capture object shapes
         val canMatchedKinds = HashMap<Int, String>()
@@ -144,7 +146,7 @@ class CanSurroundObjectFusion {
                 )
             }
         }
-        if (frame.ego.rightBlindspot) {
+        if (frame.ego.rightBlindspot && !rightIsHardBarrier) {
             val hasRightFlank = objects.any { it.yRel in -5.6f..-1.4f && it.dRel in -15f..4.5f }
             if (!hasRightFlank) {
                 objects.add(

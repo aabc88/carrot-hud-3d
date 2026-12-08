@@ -162,4 +162,98 @@ class CompactStateDecoderTest {
         // Mock JSON server URL remains untouched
         assertEquals("ws://192.168.0.10:7720/ws/hud", CompactStateDecoder.normalizeUrl("ws://192.168.0.10:7720/ws/hud"))
     }
+
+    @Test
+    fun rejectsStationarySidewalkBollardsAtRedLightWhileKeepingRealVehicles() {
+        val decoder = CompactStateDecoder()
+        val xs = listOf(0f, 5f, 10f, 20f, 40f, 80f)
+        // Exact real-world red-light curb scene: ego in rightmost Lane 2 next to yellow curb & sidewalk bollards!
+        val model = com.carrothud.app.data.model.ModelGeometry(
+            x = xs,
+            pathY = List(xs.size) { 0f },
+            lanes = listOf(
+                com.carrothud.app.data.model.LaneLineData(List(xs.size) { 5.0f }, 0.8f, "yellow_solid"),
+                com.carrothud.app.data.model.LaneLineData(List(xs.size) { 1.5f }, 0.95f, "dashed"),
+                com.carrothud.app.data.model.LaneLineData(List(xs.size) { -1.6f }, 0.95f, "yellow_solid"),
+                com.carrothud.app.data.model.LaneLineData(List(xs.size) { -4.8f }, 0.4f, "solid"),
+            ),
+            roadEdges = listOf(
+                com.carrothud.app.data.model.RoadEdgeData(List(xs.size) { 5.3f }, 0.25f),
+                com.carrothud.app.data.model.RoadEdgeData(List(xs.size) { -1.8f }, 0.25f),
+            ),
+        )
+
+        // 8 static metal bollards & poles along the right sidewalk (vRel=0, vEgo=0)
+        val bollards = (1..8).map { i ->
+            CompactStateDecoder.DecodedRadarPoint(
+                trackId = 300 + i,
+                dRel = 4f + i * 3.5f,
+                yRel = -2.2f,
+                vRel = 0f,
+                measured = true,
+                source = "frontRadar",
+            )
+        }
+        // Plus a stationary unconfirmed pole inside the left lane (never moved >= 8 km/h)
+        val staticPole = CompactStateDecoder.DecodedRadarPoint(
+            trackId = 399,
+            dRel = 18f,
+            yRel = 3.2f,
+            vRel = 0f,
+            measured = true,
+            source = "frontRadar",
+        )
+        // Plus a REAL moving car passing on the left lane (+3.2m left, 36 km/h = 10 m/s)
+        val movingLeftCar = CompactStateDecoder.DecodedRadarPoint(
+            trackId = 410,
+            dRel = 16f,
+            yRel = 3.2f,
+            vRel = 10.0f,
+            measured = true,
+            source = "frontRadar",
+        )
+        // Plus a REAL stopped ego-lane lead1 directly ahead at the red light (radarState.leadOne)
+        val stoppedLead1 = CompactStateDecoder.DecodedRadarLead(
+            dRel = 9.5f, yRel = 0.05f, vRel = 0f, aRel = 0f, vLead = 0f, vLat = 0f,
+            fcw = false, status = true, modelProb = 0.95f, radar = true, radarTrackId = 101,
+        )
+        val emptyLead = CompactStateDecoder.DecodedRadarLead(
+            0f, 0f, 0f, 0f, 0f, 0f, false, false, 0f, false, -1,
+        )
+        val rs = CompactStateDecoder.DecodedRadarState(
+            leadOne = stoppedLead1,
+            leadTwo = emptyLead,
+            leadRight = CompactStateDecoder.DecodedRadarLead(
+                // Static bollard falsely picked up as radar-only leadRight outside yellow curb!
+                dRel = 12f, yRel = -2.3f, vRel = 0f, aRel = 0f, vLead = 0f, vLat = 0f,
+                fcw = false, status = true, modelProb = 0.05f, radar = true, radarTrackId = 302,
+            ),
+            leadLeft = emptyLead,
+            leadsLeft = emptyList(),
+            leadsCenter = listOf(stoppedLead1),
+            leadsRight = emptyList(),
+        )
+
+        var lastOut = emptyList<com.carrothud.app.data.model.TrackedObject>()
+        // Simulate 5 frames (250ms) stopped at 0 km/h
+        for (f in 0 until 5) {
+            lastOut = decoder.buildTrackedObjects(
+                vEgoMs = 0f,
+                rs = rs,
+                points = bollards + staticPole + movingLeftCar,
+                model = model,
+                leftLaneCode = 10,
+                rightLaneCode = 21, // solid yellow right curb
+                nowMs = 10_000L + f * 50L,
+            )
+        }
+
+        // ALL 8 sidewalk bollards + static pole + radar-only sidewalk leadRight MUST be rejected!
+        assertTrue("Expected zero sidewalk bollards (301..308)", lastOut.none { it.id in 301..308 })
+        assertTrue("Expected static never-moved pole (399) to be rejected", lastOut.none { it.id == 399 })
+        // Stopped real ego-lane lead1 AND moving left-lane car MUST both remain!
+        assertNotNull("Stopped real lead1 at red light must stay visible", lastOut.firstOrNull { it.role == "lead1" })
+        assertNotNull("Moving car inside left lane must be promoted after persistence", lastOut.firstOrNull { it.id == 410 })
+        assertEquals(2, lastOut.size)
+    }
 }

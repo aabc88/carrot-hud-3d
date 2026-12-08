@@ -43,6 +43,15 @@ class CompactStateDecoder {
     private var carrotMan: DecodedCarrotMan? = null
     private var carrotNavi: DecodedCarrotNavi? = null
 
+    private data class RawTrackMemory(
+        var validCount: Int = 0,
+        var movingCount: Int = 0,
+        var everConfirmedMoving: Boolean = false,
+        var lastSeenMs: Long = 0L,
+    )
+
+    private val rawTrackHistory = HashMap<Int, RawTrackMemory>()
+
     /**
      * Decodes a raw WebSocket binary message (`CVS1` or `CVB1`) and returns a fresh
      * [HudTelemetryFrame] if at least one known service frame was decoded.
@@ -503,7 +512,15 @@ class CompactStateDecoder {
         )
 
         val model = buildModelGeometry(mv, leftLaneCode, rightLaneCode, navi.routePath)
-        val objects = buildTrackedObjects(vEgoMs, rs, liveTracks)
+        val objects = buildTrackedObjects(
+            vEgoMs = vEgoMs,
+            rs = rs,
+            points = liveTracks,
+            model = model,
+            leftLaneCode = leftLaneCode,
+            rightLaneCode = rightLaneCode,
+            nowMs = nowMs,
+        )
 
         return HudTelemetryFrame(
             v = 1,
@@ -582,23 +599,35 @@ class CompactStateDecoder {
         return ModelGeometry(x = SAMPLE_X, pathY = pathY, lanes = lanes, roadEdges = edges)
     }
 
-    private fun buildTrackedObjects(
+    internal fun buildTrackedObjects(
         vEgoMs: Float,
         rs: DecodedRadarState?,
         points: List<DecodedRadarPoint>,
+        model: ModelGeometry = ModelGeometry(),
+        leftLaneCode: Int = 0,
+        rightLaneCode: Int = 0,
+        nowMs: Long = System.currentTimeMillis(),
     ): List<TrackedObject> {
-        val out = ArrayList<TrackedObject>(16)
+        val out = ArrayList<TrackedObject>(12)
         fun isDup(d: Float, y: Float, dt: Float = 3.2f, yt: Float = 1.35f): Boolean =
             out.any { abs(it.dRel - d) < dt && abs(it.yRel - y) < yt }
 
+        // Evict stale raw track history (> 1.2s unseen) so ID reuse starts clean
+        val staleIt = rawTrackHistory.entries.iterator()
+        while (staleIt.hasNext()) {
+            val m = staleIt.next().value
+            if (nowMs - m.lastSeenMs > RAW_TRACK_STALE_MS || nowMs < m.lastSeenMs - 5_000L) {
+                staleIt.remove()
+            }
+        }
+
         if (rs != null) {
-            val leadPairs = listOf(
+            // Tier 1: Primary ego-lane leads (ALWAYS kept even when stopped at 0 km/h!)
+            val primaryLeads = listOf(
                 Triple(rs.leadOne, "lead1", 101),
                 Triple(rs.leadTwo, "lead2", 102),
-                Triple(rs.leadLeft, "left_lead", 103),
-                Triple(rs.leadRight, "right_lead", 104),
             )
-            for ((ld, role, fallbackId) in leadPairs) {
+            for ((ld, role, fallbackId) in primaryLeads) {
                 if (!ld.status || ld.dRel !in 1f..110f || abs(ld.yRel) > 9.5f) continue
                 if (isDup(ld.dRel, ld.yRel, 2.2f, 1.0f)) continue
                 val tid = if (ld.radarTrackId > 0) ld.radarTrackId else fallbackId
@@ -644,22 +673,110 @@ class CompactStateDecoder {
                     break
                 }
             }
+
+            // Tier 2: Adjacent-lane leads from radarState (leadLeft/leadRight + leadsLeft/leadsRight,
+            // matching CarrotPilot external monitor `road_overlay_lead_model.js` + `cluster_scene.py`).
+            // Reject static radar-only sidewalk/curb clutter outside roadEdges!
+            val sideCandidates = ArrayList<Pair<DecodedRadarLead, Pair<String, Int>>>(6)
+            sideCandidates.add(rs.leadLeft to ("left_lead" to 103))
+            sideCandidates.add(rs.leadRight to ("right_lead" to 104))
+            rs.leadsLeft.take(2).forEachIndexed { i, ld -> sideCandidates.add(ld to ("left_lead" to (110 + i))) }
+            rs.leadsRight.take(2).forEachIndexed { i, ld -> sideCandidates.add(ld to ("right_lead" to (120 + i))) }
+
+            for ((ld, roleAndId) in sideCandidates) {
+                if (out.size >= MAX_DISPLAY_VEHICLES) break
+                val (role, fallbackId) = roleAndId
+                if (!ld.status || ld.dRel !in 1.5f..95f || abs(ld.yRel) > 7.2f) continue
+                val vAbsKph = ld.vLead * 3.6f
+                // Reject oncoming traffic
+                if (vAbsKph <= -RADAR_STATIC_SPEED_KPH) continue
+                // Reject points outside roadEdges / yellow curb line (prevents roadside poles & bollards!)
+                if (isOutsideRoadBoundary(ld.dRel, ld.yRel, model, leftLaneCode, rightLaneCode, edgeClearanceM = 0.25f)) continue
+                // Adjacent radar-only lead must either have vision confirmation OR move >= 8 km/h
+                val hasVision = !ld.radar || ld.modelProb >= 0.35f
+                val isMoving = vAbsKph >= RADAR_STATIC_SPEED_KPH
+                if (!hasVision && !isMoving) continue
+                if (isDup(ld.dRel, ld.yRel, 4.6f, 1.45f)) continue
+                val tid = if (ld.radarTrackId > 0) ld.radarTrackId else fallbackId
+                out.add(
+                    TrackedObject(
+                        id = tid,
+                        role = role,
+                        kind = "car",
+                        source = if (ld.radar) "frontRadar" else "vision",
+                        dRel = ld.dRel,
+                        yRel = ld.yRel,
+                        vRel = ld.vRel,
+                        yvRel = ld.vLat,
+                        vAbsKph = vAbsKph.coerceAtLeast(0f),
+                        aRel = ld.aRel,
+                        prob = ld.modelProb.coerceIn(0.3f, 1f),
+                    )
+                )
+            }
         }
 
-        // Add surrounding moving liveTracks (frontRadar & corner235/180/430), including rear-side vehicles,
-        // while excluding oncoming traffic and static roadside clutter.
+        // Tier 3: Raw `liveTracks` (frontRadar & corner235/180/430) — strict CarrotPilot `cluster_scene.py` rules:
+        //  - Must be `measured == true` (never unmeasured predicted ghosts)
+        //  - Must lie strictly INSIDE `modelV2.roadEdges` & yellow divider/curb (`>= 0.50m` clearance)
+        //  - Must NEVER promote stationary roadside bollards/poles/guardrails (`vAbsKph < 8 km/h`),
+        //    even when ego is stopped at 0 km/h! Requires sustained motion >= 8 km/h across multiple frames.
+        //  - Deduplicated with realistic vehicle spacing (5.8m x 1.55m) and capped at 10 total vehicles.
         val sortedPts = points.sortedBy { abs(it.dRel) + abs(it.yRel) * 2.5f }
         for (p in sortedPts) {
-            if (out.size >= 16) break
-            if (p.source == "scc" || p.trackId <= 0) continue
-            if (p.dRel !in -22f..98f || p.yRel !in -7.5f..5.6f) continue
-            val vAbsMs = vEgoMs + p.vRel
-            if (vEgoMs > 5f && (vAbsMs < 4.0f || p.vRel < -vEgoMs * 1.15f)) continue
+            if (p.source == "scc" || p.trackId <= 0 || !p.measured) continue
+            if (p.dRel !in -20f..95f || abs(p.yRel) > 7.2f) continue
             if (p.dRel in -3.2f..3.0f && abs(p.yRel) < 1.55f) continue
-            if (isDup(p.dRel, p.yRel, 3.2f, 1.35f)) continue
+
+            val vAbsMs = vEgoMs + p.vRel
+            val vAbsKph = vAbsMs * 3.6f
+            // Reject oncoming traffic (moving toward ego)
+            if (vAbsKph <= -RADAR_STATIC_SPEED_KPH || (vEgoMs > 3f && p.vRel < -vEgoMs * 1.15f)) continue
+
+            // Road-edge & yellow curb/divider rejection (eliminates sidewalk bollards, poles, guardrails!)
+            if (isOutsideRoadBoundary(p.dRel, p.yRel, model, leftLaneCode, rightLaneCode, edgeClearanceM = ROAD_EDGE_HARD_CLEARANCE_M)) {
+                continue
+            }
+            // Extra clearance near road edge for slow/stationary reflections (`cluster_scene.py` 1.05m rule)
+            if (vAbsKph < 18.0f && isOutsideRoadBoundary(p.dRel, p.yRel, model, leftLaneCode, rightLaneCode, edgeClearanceM = ROAD_EDGE_SLOW_CLEARANCE_M)) {
+                continue
+            }
+
+            // Temporal motion & persistence tracking per trackId
+            val isCornerRear = p.source.startsWith("corner") && p.dRel <= 2.5f
+            val mem = rawTrackHistory.getOrPut(p.trackId) { RawTrackMemory() }
+            mem.lastSeenMs = nowMs
+            mem.validCount++
+            if (vAbsKph >= RADAR_STATIC_SPEED_KPH) {
+                mem.movingCount++
+                val minMovingFrames = if (isCornerRear) 2 else 4
+                if (mem.movingCount >= minMovingFrames) {
+                    mem.everConfirmedMoving = true
+                }
+            }
+
+            if (out.size >= MAX_DISPLAY_VEHICLES) continue
+
+            // Gate 1: Never promote an object that has NEVER been observed moving >= 8 km/h!
+            if (!mem.everConfirmedMoving) continue
+
+            // Gate 2: Require multi-frame persistence (stricter for outer/far raw points)
+            val minValidFrames = when {
+                isCornerRear -> 2
+                p.dRel > 45f || abs(p.yRel) > 4.6f -> 6
+                else -> 4
+            }
+            if (mem.validCount < minValidFrames) continue
+
+            // Gate 3: If a previously-moving vehicle slowed to a stop, keep only if well inside road & near
+            if (vAbsKph < RADAR_STATIC_SPEED_KPH && p.dRel !in -12f..55f) continue
+
+            // Gate 4: Realistic vehicle spacing deduplication (no bumper-stacked phantom cars!)
+            if (isDup(p.dRel, p.yRel, RAW_VEHICLE_DEDUP_LONG_M, RAW_VEHICLE_DEDUP_LAT_M)) continue
+
             val role = when {
-                p.dRel in -22f..2.5f && p.yRel in 1.55f..5.6f -> "left_rear"
-                p.dRel in -22f..2.5f && p.yRel in -5.6f..-1.55f -> "right_rear"
+                p.dRel in -20f..2.5f && p.yRel in 1.55f..5.6f -> "left_rear"
+                p.dRel in -20f..2.5f && p.yRel in -5.6f..-1.55f -> "right_rear"
                 p.dRel > 2.5f && p.dRel <= 45f && p.yRel in 1.6f..5.4f -> "left_lead"
                 p.dRel > 2.5f && p.dRel <= 45f && p.yRel in -5.4f..-1.6f -> "right_lead"
                 else -> "surround"
@@ -673,12 +790,76 @@ class CompactStateDecoder {
                     dRel = p.dRel,
                     yRel = p.yRel,
                     vRel = p.vRel,
-                    vAbsKph = (vAbsMs * 3.6f).coerceAtLeast(0f),
-                    prob = if (p.measured) 0.9f else 0.7f,
+                    vAbsKph = vAbsKph.coerceAtLeast(0f),
+                    prob = 0.9f,
                 )
             )
         }
         return out
+    }
+
+    /**
+     * Checks whether `(dRel, yRel)` lies outside the drivable same-direction road surface defined by
+     * `modelV2.roadEdges` and CAN yellow divider / yellow curb / barrier lane codes.
+     * Coordinates: `+Y` = left, `-Y` = right.
+     */
+    private fun isOutsideRoadBoundary(
+        dRel: Float,
+        yRel: Float,
+        model: ModelGeometry,
+        leftLaneCode: Int,
+        rightLaneCode: Int,
+        edgeClearanceM: Float,
+    ): Boolean {
+        val xs = model.x
+        if (xs.size < 2) return false
+        val d = dRel.coerceAtLeast(0f)
+
+        // Left yellow center line or left barrier -> hard left wall
+        val leftColor = leftLaneCode / 10
+        val leftType = leftLaneCode % 10
+        val l1 = model.lanes.getOrNull(1)
+        if ((leftColor == 2 || (leftLaneCode > 0 && (leftType == 3 || leftType == 8))) && l1 != null && l1.y.size == xs.size) {
+            val l1Y = sampleModelCurve(xs, l1.y, d)
+            if (yRel > l1Y + 0.15f) return true
+        }
+
+        // Right yellow curb line or right road-edge/barrier -> hard right wall (blocks sidewalk bollards!)
+        val rightColor = rightLaneCode / 10
+        val rightType = rightLaneCode % 10
+        val l2 = model.lanes.getOrNull(2)
+        if ((rightColor == 2 || (rightLaneCode > 0 && (rightType == 3 || rightType == 8))) && l2 != null && l2.y.size == xs.size) {
+            val l2Y = sampleModelCurve(xs, l2.y, d)
+            if (yRel < l2Y - 0.15f) return true
+        }
+
+        // ModelV2 left & right road edges (curbs, sidewalks, guardrails)
+        val leftEdge = model.roadEdges.getOrNull(0)
+        if (leftEdge != null && leftEdge.std < 1.25f && leftEdge.y.size == xs.size) {
+            val leftEdgeY = sampleModelCurve(xs, leftEdge.y, d)
+            if (yRel > leftEdgeY - edgeClearanceM) return true
+        }
+        val rightEdge = model.roadEdges.getOrNull(1)
+        if (rightEdge != null && rightEdge.std < 1.25f && rightEdge.y.size == xs.size) {
+            val rightEdgeY = sampleModelCurve(xs, rightEdge.y, d)
+            if (yRel < rightEdgeY + edgeClearanceM) return true
+        }
+        return false
+    }
+
+    private fun sampleModelCurve(xs: List<Float>, ys: List<Float>, d: Float): Float {
+        if (xs.isEmpty() || ys.isEmpty()) return 0f
+        if (d <= xs.first()) return ys.first()
+        if (d >= xs.last()) return ys.last()
+        var lo = 0
+        var hi = xs.size - 1
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (xs[mid] <= d) lo = mid else hi = mid
+        }
+        val span = (xs[hi] - xs[lo]).coerceAtLeast(1e-4f)
+        val frac = (d - xs[lo]) / span
+        return ys[lo] + (ys[hi] - ys[lo]) * frac
     }
 
     private fun buildNaviState(cn: DecodedCarrotNavi?, cm: DecodedCarrotMan?): NaviState {
@@ -1035,18 +1216,18 @@ class CompactStateDecoder {
         val position: XyzData, val laneLines: List<XyzData>, val laneLineProbs: List<Float>,
         val roadEdges: List<XyzData>, val roadEdgeStds: List<Float>,
     )
-    private data class DecodedRadarLead(
+    internal data class DecodedRadarLead(
         val dRel: Float, val yRel: Float, val vRel: Float, val aRel: Float, val vLead: Float,
         val vLat: Float, val fcw: Boolean, val status: Boolean, val modelProb: Float,
         val radar: Boolean, val radarTrackId: Int,
     )
-    private data class DecodedRadarState(
+    internal data class DecodedRadarState(
         val leadOne: DecodedRadarLead, val leadTwo: DecodedRadarLead,
         val leadRight: DecodedRadarLead, val leadLeft: DecodedRadarLead,
         val leadsLeft: List<DecodedRadarLead>, val leadsCenter: List<DecodedRadarLead>,
         val leadsRight: List<DecodedRadarLead>,
     )
-    private data class DecodedRadarPoint(
+    internal data class DecodedRadarPoint(
         val trackId: Int, val dRel: Float, val yRel: Float, val vRel: Float,
         val measured: Boolean, val source: String,
     )
@@ -1096,6 +1277,15 @@ class CompactStateDecoder {
 
         const val COMPACT_SERVICES_QUERY =
             "carState,selfdriveState,carControl,lateralPlan,modelV2,radarState,liveTracks,carrotMan,carrotNavi"
+
+        // CarrotPilot external monitor (`cluster_scene.py`) calibrated vehicle promotion thresholds
+        private const val RAW_TRACK_STALE_MS = 1_200L
+        private const val RADAR_STATIC_SPEED_KPH = 8.0f
+        private const val ROAD_EDGE_HARD_CLEARANCE_M = 0.50f
+        private const val ROAD_EDGE_SLOW_CLEARANCE_M = 1.05f
+        private const val RAW_VEHICLE_DEDUP_LONG_M = 5.8f
+        private const val RAW_VEHICLE_DEDUP_LAT_M = 1.55f
+        private const val MAX_DISPLAY_VEHICLES = 10
 
         fun mapTbtTurnCodeStatic(code: Int): String = when (code) {
             12, 16, 139 -> "left"

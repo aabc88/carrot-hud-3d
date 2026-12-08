@@ -174,6 +174,10 @@ class BirdEyeGlRenderer(
         return m.lanes.size >= 2 && m.lanes[1].style.startsWith("yellow")
     }
 
+    private fun isYellowCurbRight(m: ModelGeometry): Boolean {
+        return m.lanes.size >= 3 && m.lanes[2].style.startsWith("yellow")
+    }
+
     /** Leftmost Y boundary (+Y = left) of our same-direction carriageway — excludes oncoming side. */
     private fun sameDirLeftLimitY(m: ModelGeometry, d: Float): Float {
         val xs = m.x
@@ -205,6 +209,10 @@ class BirdEyeGlRenderer(
         val farRightLane = m.lanes.getOrNull(3)
         val rightEdge = m.roadEdges.getOrNull(1)
 
+        if (isYellowCurbRight(m) && rightLane != null && rightLane.y.size == xs.size) {
+            // Yellow curb no-parking line on our right: stop road surface cleanly at curb!
+            return sampleCurve(xs, rightLane.y, d) - 0.18f
+        }
         val baseRight = when {
             farRightLane != null && farRightLane.prob >= 0.16f && farRightLane.y.size == xs.size ->
                 sampleCurve(xs, farRightLane.y, d) - 0.55f
@@ -214,7 +222,8 @@ class BirdEyeGlRenderer(
         }
         val edgeY = if (rightEdge != null && rightEdge.y.size == xs.size) sampleCurve(xs, rightEdge.y, d) else baseRight
         val pathY = if (m.pathY.size == xs.size) sampleCurve(xs, m.pathY, d) else 0f
-        return kotlin.math.max(min(baseRight, edgeY), pathY - 6.8f)
+        // Right side is negative Y -> max(baseRight, edgeY) clamps inside the curb/road edge!
+        return kotlin.math.max(kotlin.math.max(baseRight, edgeY), pathY - 6.8f)
     }
 
     private fun isOppositeDirectionOrOutside(item: InterpolatedObject, snap: RenderSceneSnapshot): Boolean {
@@ -224,8 +233,12 @@ class BirdEyeGlRenderer(
         val vEgo = snap.frame.ego.vEgoMs
         // Filter oncoming radar traffic moving toward ego (CAN stock icons & BSM are already ego-direction OEM objects)
         if (!isCanSynthesized && vEgo > 5f && (o.vAbsKph < 8f || o.vRel < -vEgo * 1.15f)) return true
-        val leftLim = sameDirLeftLimitY(snap.frame.model, o.dRel.coerceAtLeast(0f))
-        if (o.yRel > leftLim + 0.45f) return true
+        val dSample = o.dRel.coerceAtLeast(0f)
+        val leftLim = sameDirLeftLimitY(snap.frame.model, dSample)
+        val rightLim = sameDirRightLimitY(snap.frame.model, dSample)
+        val margin = if (isCanSynthesized) 0.85f else 0.35f
+        if (o.yRel > leftLim + margin) return true
+        if (o.yRel < rightLim - margin) return true
         return false
     }
 
@@ -479,11 +492,13 @@ class BirdEyeGlRenderer(
         val blinkR = snap.frame.ego.rightBlinker
         val blinkPulse = 0.55f + 0.45f * sin(snap.animTimeS * 8f)
         val hideFarLeftOncoming = isYellowCenterLeft(m)
+        val hideFarRightCurb = isYellowCurbRight(m)
 
         m.lanes.forEachIndexed { idx, lane ->
             if (lane.y.size != xs.size || lane.prob < 0.12f) return@forEachIndexed
-            // Never render opposite-direction lane across yellow center divider
+            // Never render opposite-direction lane across yellow center divider or sidewalk lane across yellow curb
             if (idx == 0 && hideFarLeftOncoming) return@forEachIndexed
+            if (idx == 3 && hideFarRightCurb) return@forEachIndexed
             val isInnerLeft = idx == 1
             val isInnerRight = idx == 2
             val isEgoBorder = isInnerLeft || isInnerRight
