@@ -1,0 +1,207 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://carrothud.local/schemas/hud_telemetry_v1.schema.json",
+  "title": "CarrotHUD 3D Telemetry Frame v1",
+  "description": "20Hz WebSocket JSON payload emitted by CarrotPilot (k8 branch) bridge or local Mock server. Unified vehicle frame: +X forward (m), +Y left (m).",
+  "type": "object",
+  "required": ["v", "seq", "tsMs", "source", "ego", "control", "model", "objects", "navi"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "type": "integer", "const": 1 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "tsMs": { "type": "integer", "minimum": 0, "description": "Sender monotonic timestamp in milliseconds" },
+    "source": { "type": "string", "enum": ["mock", "carrot_k8"] },
+    "ego": {
+      "type": "object",
+      "required": ["vEgoMs", "vEgoKph", "vCruiseKph", "steerAngleDeg", "gear", "leftBlinker", "rightBlinker", "leftBlindspot", "rightBlindspot"],
+      "additionalProperties": false,
+      "properties": {
+        "vEgoMs": { "type": "number" },
+        "vEgoKph": { "type": "number", "minimum": 0 },
+        "vCruiseKph": { "type": "number", "minimum": 0, "description": "0 when cruise speed is unset" },
+        "steerAngleDeg": { "type": "number", "description": "+left, -right (matches carState.steeringAngleDeg)" },
+        "aEgoMs2": { "type": "number", "default": 0 },
+        "gasPressed": { "type": "boolean", "default": false },
+        "brakePressed": { "type": "boolean", "default": false },
+        "gear": { "type": "string", "enum": ["P", "R", "N", "D", "U"] },
+        "leftBlinker": { "type": "boolean" },
+        "rightBlinker": { "type": "boolean" },
+        "leftBlindspot": { "type": "boolean" },
+        "rightBlindspot": { "type": "boolean" },
+        "leftLaneLine": { "type": "integer", "default": 0, "description": "carState.leftLaneLine OEM code (10=white dashed, 11/14=solid, 21/24=yellow)" },
+        "rightLaneLine": { "type": "integer", "default": 0 },
+        "gapLevel": { "type": "integer", "minimum": 0, "maximum": 4, "default": 2 }
+      }
+    },
+    "control": {
+      "type": "object",
+      "required": ["enabled", "active", "latActive", "longActive", "state", "laneChangeState", "laneChangeDir", "desire"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "latActive": { "type": "boolean" },
+        "longActive": { "type": "boolean" },
+        "experimentalMode": { "type": "boolean", "default": false },
+        "state": { "type": "string", "enum": ["disabled", "preEnabled", "enabled", "softDisabling", "overriding"] },
+        "laneChangeState": { "type": "string", "enum": ["off", "preLaneChange", "laneChangeStarting", "laneChangeFinishing"] },
+        "laneChangeDir": { "type": "string", "enum": ["none", "left", "right"] },
+        "desire": { "type": "string", "enum": ["none", "laneChangeLeft", "laneChangeRight", "turnLeft", "turnRight", "keepLeft", "keepRight"] },
+        "lead2PreDecel": { "type": "boolean", "default": false, "description": "k8 Lead2PreDecelEnable active flag" }
+      }
+    },
+    "noa": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "active": { "type": "boolean", "default": false },
+        "mode": { "type": "string", "enum": ["OFF", "HIGHWAY_NOA", "CITY_NOD", "GRACEFUL_EXIT"], "default": "OFF" },
+        "state": { "type": "string", "default": "OFF" },
+        "dryRun": { "type": "boolean", "default": false },
+        "badgeText": { "type": "string", "default": "" },
+        "statusText": { "type": "string", "default": "" },
+        "vTargetKph": { "type": "number", "default": 0 },
+        "speedLimitActive": { "type": "boolean", "default": false },
+        "alertText1": { "type": "string", "default": "" },
+        "alertText2": { "type": "string", "default": "" },
+        "severity": { "type": "string", "enum": ["normal", "action", "caution", "warning"], "default": "normal" }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": ["x", "pathY", "lanes", "roadEdges"],
+      "additionalProperties": false,
+      "properties": {
+        "x": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 33,
+          "description": "Forward longitudinal sample coordinates in meters (shared by pathY, lanes, roadEdges)"
+        },
+        "pathY": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 33,
+          "description": "Predicted path lateral coordinates (+left in meters)"
+        },
+        "lanes": {
+          "type": "array",
+          "maxItems": 4,
+          "description": "Up to 4 lane lines ordered [farLeft, left, right, farRight]",
+          "items": {
+            "type": "object",
+            "required": ["y", "prob", "style"],
+            "additionalProperties": false,
+            "properties": {
+              "y": { "type": "array", "items": { "type": "number" } },
+              "prob": { "type": "number", "minimum": 0, "maximum": 1 },
+              "style": { "type": "string", "enum": ["dashed", "solid", "yellow_solid", "yellow_dashed", "unknown"] }
+            }
+          }
+        },
+        "roadEdges": {
+          "type": "array",
+          "maxItems": 2,
+          "description": "[leftRoadEdge, rightRoadEdge]",
+          "items": {
+            "type": "object",
+            "required": ["y", "std"],
+            "additionalProperties": false,
+            "properties": {
+              "y": { "type": "array", "items": { "type": "number" } },
+              "std": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "objects": {
+      "type": "array",
+      "maxItems": 24,
+      "items": {
+        "type": "object",
+        "required": ["id", "role", "kind", "dRel", "yRel", "vRel"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "integer" },
+          "role": { "type": "string", "enum": ["lead1", "lead2", "left_lead", "right_lead", "cut_in", "track", "icon"] },
+          "kind": { "type": "string", "enum": ["car", "truck", "motorcycle", "bicycle", "person", "unknown"] },
+          "source": { "type": "string", "enum": ["radar", "frontRadar", "corner235", "stockIcon", "mock"], "default": "radar" },
+          "dRel": { "type": "number", "description": "Longitudinal distance from ego front bumper (+forward, -rear, m)" },
+          "yRel": { "type": "number", "description": "Lateral offset (+left, -right, m)" },
+          "vRel": { "type": "number", "description": "Relative longitudinal velocity v_obj - v_ego (m/s)" },
+          "yvRel": { "type": "number", "default": 0, "description": "Relative lateral velocity (+left, m/s)" },
+          "vAbsKph": { "type": "number", "default": 0 },
+          "aRel": { "type": "number", "default": 0 },
+          "prob": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 }
+        }
+      }
+    },
+    "navi": {
+      "type": "object",
+      "required": ["active", "source", "turnType", "distToTurnM", "roadLimitKph", "trafficState", "camera"],
+      "additionalProperties": false,
+      "properties": {
+        "active": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["none", "carrot_navi", "carrotman", "carrot", "stock_oem", "naver", "naver_notif", "fused"] },
+        "turnType": {
+          "type": "string",
+          "enum": ["none", "straight", "left", "right", "slight_left", "slight_right", "exit_left", "exit_right", "uturn"]
+        },
+        "distToTurnM": { "type": "number", "minimum": 0 },
+        "roadName": { "type": "string", "default": "" },
+        "tbtText": { "type": "string", "default": "" },
+        "roadLimitKph": { "type": "integer", "minimum": 0 },
+        "etaSec": { "type": "integer", "minimum": 0, "default": 0 },
+        "remainDistM": { "type": "integer", "minimum": 0, "default": 0 },
+        "trafficState": { "type": "integer", "enum": [0, 1, 2, 3], "description": "0=off, 1=red, 2=green, 3=left_arrow" },
+        "camera": {
+          "type": "object",
+          "required": ["active", "type", "limitKph", "distM"],
+          "additionalProperties": false,
+          "properties": {
+            "active": { "type": "boolean" },
+            "type": { "type": "string", "enum": ["none", "speed", "signal", "section", "bump", "school"] },
+            "limitKph": { "type": "integer", "minimum": 0 },
+            "distM": { "type": "number", "minimum": 0 },
+            "label": { "type": "string", "default": "" }
+          }
+        },
+        "curve": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "active": { "type": "boolean", "default": false },
+            "speedKph": { "type": "number", "default": 0 },
+            "isRamp": { "type": "boolean", "default": false }
+          }
+        },
+        "laneGuidance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "present": { "type": "boolean", "default": false },
+            "count": { "type": "integer", "minimum": 0, "default": 0 },
+            "currentLane": { "type": "integer", "default": -1 },
+            "available": { "type": "array", "items": { "type": "integer" } },
+            "distanceM": { "type": "integer", "minimum": 0, "default": 0 }
+          }
+        },
+        "trafficSignal": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "visible": { "type": "boolean", "default": false },
+            "distanceM": { "type": "integer", "minimum": 0, "default": 0 },
+            "redOn": { "type": "boolean", "default": false },
+            "redRemainSec": { "type": "integer", "minimum": 0, "default": 0 },
+            "greenOn": { "type": "boolean", "default": false },
+            "greenRemainSec": { "type": "integer", "minimum": 0, "default": 0 }
+          }
+        }
+      }
+    }
+  }
+}

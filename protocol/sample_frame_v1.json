@@ -1,0 +1,162 @@
+{
+  "v": 1,
+  "seq": 1024,
+  "tsMs": 1733565154000,
+  "source": "mock",
+  "ego": {
+    "vEgoMs": 26.39,
+    "vEgoKph": 95.0,
+    "vCruiseKph": 100.0,
+    "steerAngleDeg": -1.4,
+    "aEgoMs2": 0.12,
+    "gasPressed": false,
+    "brakePressed": false,
+    "gear": "D",
+    "leftBlinker": false,
+    "rightBlinker": false,
+    "leftBlindspot": false,
+    "rightBlindspot": true,
+    "leftLaneLine": 10,
+    "rightLaneLine": 10,
+    "gapLevel": 2
+  },
+  "control": {
+    "enabled": true,
+    "active": true,
+    "latActive": true,
+    "longActive": true,
+    "experimentalMode": false,
+    "state": "enabled",
+    "laneChangeState": "off",
+    "laneChangeDir": "none",
+    "desire": "none",
+    "lead2PreDecel": false
+  },
+  "noa": {
+    "active": true,
+    "mode": "HIGHWAY_NOA",
+    "state": "CRUISE_KEEP",
+    "dryRun": false,
+    "badgeText": "고속도로 NOA",
+    "statusText": "고속도로 자동 순항 · 100km/h",
+    "vTargetKph": 100.0,
+    "speedLimitActive": false,
+    "alertText1": "",
+    "alertText2": "",
+    "severity": "normal"
+  },
+  "model": {
+    "x": [0.0, 2.5, 5.0, 8.0, 12.0, 16.0, 22.0, 28.0, 35.0, 44.0, 54.0, 65.0, 76.0, 88.0, 100.0],
+    "pathY": [0.0, 0.0, -0.01, -0.02, -0.05, -0.09, -0.17, -0.27, -0.42, -0.66, -1.0, -1.45, -1.98, -2.65, -3.42],
+    "lanes": [
+      {
+        "y": [5.25, 5.25, 5.24, 5.23, 5.2, 5.16, 5.08, 4.98, 4.83, 4.59, 4.25, 3.8, 3.27, 2.6, 1.83],
+        "prob": 0.72,
+        "style": "solid"
+      },
+      {
+        "y": [1.75, 1.75, 1.74, 1.73, 1.7, 1.66, 1.58, 1.48, 1.33, 1.09, 0.75, 0.3, -0.23, -0.9, -1.67],
+        "prob": 0.96,
+        "style": "dashed"
+      },
+      {
+        "y": [-1.75, -1.75, -1.76, -1.77, -1.8, -1.84, -1.92, -2.02, -2.17, -2.41, -2.75, -3.2, -3.73, -4.4, -5.17],
+        "prob": 0.95,
+        "style": "dashed"
+      },
+      {
+        "y": [-5.25, -5.25, -5.26, -5.27, -5.3, -5.34, -5.42, -5.52, -5.67, -5.91, -6.25, -6.7, -7.23, -7.9, -8.67],
+        "prob": 0.81,
+        "style": "solid"
+      }
+    ],
+    "roadEdges": [
+      {
+        "y": [5.8, 5.8, 5.79, 5.78, 5.75, 5.71, 5.63, 5.53, 5.38, 5.14, 4.8, 4.35, 3.82, 3.15, 2.38],
+        "std": 0.25
+      },
+      {
+        "y": [-6.1, -6.1, -6.11, -6.12, -6.15, -6.19, -6.27, -6.37, -6.52, -6.76, -7.1, -7.55, -8.08, -8.75, -9.52],
+        "std": 0.3
+      }
+    ]
+  },
+  "objects": [
+    {
+      "id": 101,
+      "role": "lead1",
+      "kind": "car",
+      "source": "frontRadar",
+      "dRel": 34.2,
+      "yRel": -0.38,
+      "vRel": -1.4,
+      "yvRel": 0.0,
+      "vAbsKph": 90.0,
+      "aRel": -0.2,
+      "prob": 0.99
+    },
+    {
+      "id": 102,
+      "role": "lead2",
+      "kind": "truck",
+      "source": "frontRadar",
+      "dRel": 78.5,
+      "yRel": -1.85,
+      "vRel": -3.1,
+      "yvRel": 0.0,
+      "vAbsKph": 83.8,
+      "aRel": -0.5,
+      "prob": 0.88
+    },
+    {
+      "id": 205,
+      "role": "right_lead",
+      "kind": "car",
+      "source": "corner235",
+      "dRel": 14.5,
+      "yRel": -3.4,
+      "vRel": 1.8,
+      "yvRel": 0.05,
+      "vAbsKph": 101.5,
+      "aRel": 0.0,
+      "prob": 0.94
+    },
+    {
+      "id": 505,
+      "role": "icon",
+      "kind": "car",
+      "source": "stockIcon",
+      "dRel": -8.4,
+      "yRel": -3.3,
+      "vRel": 2.2,
+      "yvRel": 0.0,
+      "vAbsKph": 102.9,
+      "aRel": 0.0,
+      "prob": 0.9
+    }
+  ],
+  "navi": {
+    "active": true,
+    "source": "fused",
+    "turnType": "exit_right",
+    "distToTurnM": 420.0,
+    "roadName": "경부고속도로",
+    "tbtText": "판교IC 방면 오른쪽 고속도로 출구",
+    "roadLimitKph": 100,
+    "etaSec": 1140,
+    "remainDistM": 18400,
+    "trafficState": 0,
+    "camera": {
+      "active": true,
+      "type": "speed",
+      "limitKph": 100,
+      "distM": 350.0,
+      "label": "고정식 과속단속 100km/h"
+    },
+    "curve": {
+      "active": false,
+      "speedKph": 0.0,
+      "isRamp": false
+    }
+  }
+}

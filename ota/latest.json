@@ -1,0 +1,7 @@
+{
+  "versionCode": 4,
+  "versionName": "1.3.1",
+  "apkUrl": "https://github.com/aabc88/carrot-hud-3d/releases/download/v1.3.1/CarrotHUD_3D_v1.3.1.apk",
+  "permanentApkUrl": "https://github.com/aabc88/carrot-hud-3d/releases/latest/download/CarrotHUD_3D.apk",
+  "notes": "24시간 GitHub 정식 OTA 자동 업데이트 · 후측방 차량 인식 · CAN 차종별 3D 모델 및 모양 고정 유지"
+}

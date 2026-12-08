@@ -1,0 +1,21 @@
+# Android / Gradle build outputs
+android-app/.gradle/
+android-app/.idea/
+android-app/.kotlin/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+*.iml
+*.keystore
+*.jks
+
+# Built APKs (distributed via GitHub Releases, not git objects)
+dist/
+*.apk
+
+# Python & large sample logs / videos
+__pycache__/
+*.pyc
+mock-server/*.jsonl
+*.mp4
+*.log
