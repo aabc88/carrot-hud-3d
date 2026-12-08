@@ -15,27 +15,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
-import java.net.SocketTimeoutException
 
 /**
- * Dual-engine CarrotPilot `k8` auto-discovery that works reliably EVEN when TMAP / Naver / CarrotLink
- * already occupies UDP port 7705 or when Samsung Hotspot rotates DHCP client IPs:
+ * Zero-conflict CarrotPilot `k8` auto-discovery that NEVER binds UDP port 7705,
+ * guaranteeing 0% interference with Naver Map, TMAP, or CarrotLink external-monitor discovery!
  *
- * 1. **Passive UDP 7705 listener** (picks LAN `srcIp` over Tailscale `100.x` in beacon JSON).
- * 2. **Active Fast TCP-7000 LAN/Hotspot scanner** (ZERO UDP dependency):
- *    - First checks priority remembered LAN IPs & ARP neighbor table (`/proc/net/arp`, if readable)
- *    - Sweeps active local private `/24` hotspot (`swlan*`/`ap*`) & Wi-Fi (`wlan*`) subnets in parallel (< 2s)
- *    - Verifies port 7000 is reachable before reporting
- * 3. **Safe Tailscale Fallback (NO flip-flop!)**:
- *    - LAN/Hotspot ALWAYS takes priority; Tailscale fallback is ONLY invoked when ALL LAN probes find
- *      nothing AND the Tailscale IP responds to TCP 7000.
- *    - Discovery stops IMMEDIATELY once connected (`stop()`).
+ * Discovery order (stops immediately once WebSocket connects):
+ * 1. Fast TCP-7000 probe of remembered LAN IPs + ARP neighbor table (`/proc/net/arp`, < 0.4s)
+ * 2. Parallel `/24` TCP-7000 sweep on active hotspot (`swlan*`/`ap*`) & Wi-Fi (`wlan*`) interfaces (< 1.8s)
+ * 3. Safe Tailscale fallback ONLY when ALL local LAN/Hotspot probes find nothing AND Tailscale port 7000 responds
  */
 class CommaDiscoveryListener {
 
@@ -46,7 +38,6 @@ class CommaDiscoveryListener {
     private val _scanStatus = MutableStateFlow("")
     val scanStatus: StateFlow<String> = _scanStatus.asStateFlow()
 
-    private var udpJob: Job? = null
     private var scanJob: Job? = null
 
     fun start(
@@ -54,53 +45,9 @@ class CommaDiscoveryListener {
         fallbackTailscaleIp: String? = null,
         onHostDiscovered: ((ip: String, isTailscale: Boolean) -> Unit)? = null,
     ) {
-        if (udpJob?.isActive == true || scanJob?.isActive == true) return
+        if (scanJob?.isActive == true) return
 
-        // Engine 1: Passive UDP 7705 beacon listener (retries cleanly if port is momentarily busy)
-        udpJob = scope.launch {
-            var lastReported: String? = null
-            while (isActive) {
-                var socket: DatagramSocket? = null
-                try {
-                    socket = DatagramSocket(null).apply {
-                        reuseAddress = true
-                        broadcast = true
-                        soTimeout = 1500
-                        bind(InetSocketAddress(DISCOVERY_PORT))
-                    }
-                    val buf = ByteArray(1024)
-                    val packet = DatagramPacket(buf, buf.size)
-                    while (isActive) {
-                        try {
-                            socket.receive(packet)
-                            val text = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
-                            val jsonIp = parseBeaconIp(text)
-                            val srcIp = packet.address?.hostAddress?.trim()
-                            val lanIp = pickBestLanIp(jsonIp, srcIp)
-                            if (lanIp != null) {
-                                _discoveredIp.value = lanIp
-                                if (lanIp != lastReported && probeTcpPort(lanIp, 7000, timeoutMs = 800)) {
-                                    lastReported = lanIp
-                                    _scanStatus.value = "UDP 발견: $lanIp:7000"
-                                    onHostDiscovered?.invoke(lanIp, false)
-                                }
-                            }
-                        } catch (_: SocketTimeoutException) {
-                            // Keep listening while disconnected
-                        } catch (_: Exception) {
-                            // Ignore malformed UDP datagrams
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Port 7705 occupied by TMAP/CarrotLink — Engine 2 active TCP scanner handles discovery!
-                    delay(4_000L)
-                } finally {
-                    runCatching { socket?.close() }
-                }
-            }
-        }
-
-        // Engine 2: Active Fast TCP-7000 LAN / Hotspot Subnet Scanner (+ safe Tailscale fallback)
+        // Pure TCP-7000 Active LAN / Hotspot Scanner (NEVER binds UDP 7705 -> zero Naver/TMAP conflict!)
         scanJob = scope.launch {
             while (isActive) {
                 // Phase A: Fast probe of priority remembered LAN IPs + ARP neighbors (< 0.4s)
@@ -163,8 +110,6 @@ class CommaDiscoveryListener {
     }
 
     fun stop() {
-        udpJob?.cancel()
-        udpJob = null
         scanJob?.cancel()
         scanJob = null
     }
@@ -226,11 +171,6 @@ class CommaDiscoveryListener {
             }
         }
 
-        /**
-         * Selects a reachable RFC1918 LAN IP from `(jsonIp, srcIp)`, ignoring Tailscale `100.64.0.0/10`
-         * and loopback `127.x.x.x`. If Comma 4 put its Tailscale IP in JSON while broadcasting over
-         * Wi-Fi/hotspot, `srcIp` is STILL the reachable Wi-Fi/hotspot IP!
-         */
         internal fun pickBestLanIp(jsonIp: String?, srcIp: String?): String? {
             if (!jsonIp.isNullOrBlank() && isPrivateLanIp(jsonIp)) return jsonIp
             if (!srcIp.isNullOrBlank() && isPrivateLanIp(srcIp)) return srcIp
@@ -247,7 +187,7 @@ class CommaDiscoveryListener {
 
         /**
          * Enumerates active local private IPv4 interfaces, prioritizing Android/Samsung hotspot APs
-         * (`swlan*`, `ap*`, `rndis*`) ahead of regular Wi-Fi (`wlan*`) and excluding VPN/Tailscale tunnels.
+         * (`swlan*`, `ap*`, `rndis*`) ahead of regular Wi-Fi (`wlan*`) and excluding VPN/Tailscale/cellular tunnels.
          */
         internal fun enumerateLocalPrivateIpv4Interfaces(): List<Pair<String, String>> {
             val found = ArrayList<Pair<String, String>>()
@@ -306,7 +246,6 @@ class CommaDiscoveryListener {
         internal fun buildSubnetScanOrder(prefix: String, selfIp: String): List<String> {
             val selfLast = selfIp.substringAfterLast('.').toIntOrNull() ?: -1
             val out = ArrayList<String>(254)
-            // Probe common DHCP starting ranges first (.1, .2..254) skipping self
             for (host in 1..254) {
                 if (host == selfLast) continue
                 out.add("$prefix.$host")
