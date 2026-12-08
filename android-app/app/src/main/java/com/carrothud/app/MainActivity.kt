@@ -1,6 +1,10 @@
 package com.carrothud.app
 
+import android.content.Context
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -97,6 +101,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var enableNotifFallback: Boolean = true
     @Volatile private var autoLanMode: Boolean = true
     private var restartDiscoveryJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private lateinit var wsClient: HudWebSocketClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -144,6 +149,8 @@ class MainActivity : ComponentActivity() {
                     val host = hostPort.substringBefore(":")
                     if (CommaDiscoveryListener.isPrivateLanIp(host)) {
                         ed.putString("last_lan_ws_url", hostPort)
+                    } else if (CommaDiscoveryListener.isTailscaleCgnat(host)) {
+                        ed.putString("last_tailscale_ws_url", hostPort)
                     }
                     ed.apply()
                 }
@@ -173,10 +180,11 @@ class MainActivity : ComponentActivity() {
         }
         connectAll(bootTarget)
 
-        // Start UDP 7705 LAN-only discovery while connecting in auto LAN mode (auto-stops on connect!)
+        // Start dual-engine LAN/hotspot auto-discovery (UDP 7705 + fast TCP-7000 subnet scan; stops on connect!)
         if (autoLanMode) {
             startLanDiscovery()
         }
+        registerNetworkChangeCallback()
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -186,6 +194,7 @@ class MainActivity : ComponentActivity() {
                     fusedFrameFlow = fusedFrameFlow,
                     labelsFlow = projectedLabels,
                     discoveredIpFlow = discoveryListener.discoveredIp,
+                    scanStatusFlow = discoveryListener.scanStatus,
                     appUpdater = appUpdater,
                     initialAutoLanMode = autoLanMode,
                     onAutoLanModeChanged = { enabled ->
@@ -242,6 +251,14 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         updateSystemBarsForWindowMode()
+        val st = wsClient.state.value
+        if (st.status == WsStatus.DISCONNECTED) {
+            wsClient.reconnectNow()
+            if (autoLanMode) {
+                discoveryListener.stop()
+                startLanDiscovery()
+            }
+        }
     }
 
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
@@ -251,6 +268,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        unregisterNetworkChangeCallback()
         restartDiscoveryJob?.cancel()
         appUpdater.cancel()
         rawCanClient.stop()
@@ -284,14 +302,52 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startLanDiscovery() {
-        discoveryListener.start { foundLanIp ->
+        val prefs = getSharedPreferences("carrot_hud_prefs", MODE_PRIVATE)
+        val lastLan = prefs.getString("last_lan_ws_url", null)?.substringBefore(":")?.trim()
+        val lastTs = prefs.getString("last_tailscale_ws_url", "100.96.185.76")?.substringBefore(":")?.trim()
+        val priorityIps = listOfNotNull(lastLan, "192.168.43.1", "172.30.1.62").distinct()
+        discoveryListener.start(
+            priorityLanIps = priorityIps,
+            fallbackTailscaleIp = lastTs,
+        ) { foundIp, _ ->
             val st = wsClient.state.value
-            val target = "$foundLanIp:7000"
+            val target = "$foundIp:7000"
             val alreadyOnTarget = st.hostLabel == target
-            // Switch ONLY if auto LAN mode is on AND not already connected to a working Comma!
-            if (autoLanMode && st.status != WsStatus.CONNECTED && st.status != WsStatus.DEMO && !alreadyOnTarget) {
+            // Connect immediately if auto mode is on, not connected/demo, and either new target or currently disconnected
+            if (autoLanMode && st.status != WsStatus.CONNECTED && st.status != WsStatus.DEMO &&
+                (!alreadyOnTarget || st.status == WsStatus.DISCONNECTED)
+            ) {
                 connectAll(target)
             }
+        }
+    }
+
+    private fun registerNetworkChangeCallback() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val st = wsClient.state.value
+                    if (st.status != WsStatus.CONNECTED && st.status != WsStatus.DEMO) {
+                        wsClient.reconnectNow()
+                        if (autoLanMode) {
+                            discoveryListener.stop()
+                            startLanDiscovery()
+                        }
+                    }
+                }
+            }
+            cm.registerNetworkCallback(NetworkRequest.Builder().build(), cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkChangeCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
         }
     }
 
@@ -330,6 +386,7 @@ private fun CarrotHudMainScreen(
     fusedFrameFlow: MutableStateFlow<HudTelemetryFrame>,
     labelsFlow: MutableStateFlow<List<ProjectedObjectLabel>>,
     discoveredIpFlow: kotlinx.coroutines.flow.StateFlow<String?>,
+    scanStatusFlow: kotlinx.coroutines.flow.StateFlow<String>,
     appUpdater: AppUpdater,
     initialAutoLanMode: Boolean,
     onAutoLanModeChanged: (Boolean) -> Unit,
@@ -350,6 +407,7 @@ private fun CarrotHudMainScreen(
     val frame by fusedFrameFlow.collectAsState()
     val labels by labelsFlow.collectAsState()
     val discoveredIp by discoveredIpFlow.collectAsState()
+    val scanStatus by scanStatusFlow.collectAsState()
     val updateState by appUpdater.state.collectAsState()
 
     var cameraPreset by remember { mutableStateOf(CameraPreset.STANDARD_FSD) }
@@ -565,6 +623,7 @@ private fun CarrotHudMainScreen(
         HudSettingsDialog(
             conn = conn,
             discoveredIp = discoveredIp,
+            scanStatus = scanStatus,
             autoLanMode = autoLanMode,
             onToggleAutoLanMode = {
                 autoLanMode = it

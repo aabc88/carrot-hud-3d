@@ -51,6 +51,7 @@ import kotlin.math.roundToInt
 fun HudSettingsDialog(
     conn: HudConnectionState,
     discoveredIp: String?,
+    scanStatus: String = "",
     autoLanMode: Boolean,
     onToggleAutoLanMode: (Boolean) -> Unit,
     onRescanLan: () -> Unit,
@@ -127,7 +128,12 @@ fun HudSettingsDialog(
                         .border(1.dp, statusColor.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    Text(text = statusLabel, color = statusColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(text = statusLabel, color = statusColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        if (conn.status != WsStatus.CONNECTED && conn.status != WsStatus.DEMO && scanStatus.isNotBlank()) {
+                            Text(text = scanStatus, color = HudColors.TextSecondary, fontSize = 10.sp)
+                        }
+                    }
                 }
 
                 Row(
@@ -138,7 +144,7 @@ fun HudSettingsDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("핫스팟 / Wi-Fi 자동 탐색 (권장)", color = HudColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "테일스케일(100.x) 브로드캐스트 튐을 차단하고 로컬 IP만 자동 연결합니다.",
+                            text = "TMAP/당근앱과 포트 충돌 없이 로컬 대역을 직접 스캔해 자동 연결하며, 로컬 미발견 시에만 Tailscale로 폴백합니다.",
                             color = HudColors.TextSecondary,
                             fontSize = 10.sp,
                             lineHeight = 13.sp,

@@ -78,6 +78,7 @@ class HudWebSocketClient(
     private val _state = MutableStateFlow(HudConnectionState())
     val state: StateFlow<HudConnectionState> = _state.asStateFlow()
 
+    private val socketLock = Any()
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var targetUrl: String = HudConnectionState.DEFAULT_WS_URL
     @Volatile private var stopped: Boolean = true
@@ -154,10 +155,21 @@ class HudWebSocketClient(
         _state.value = _state.value.copy(status = WsStatus.DISCONNECTED, rttMs = -1, rxHz = 0f)
     }
 
+    fun reconnectNow() {
+        if (stopped || demoMode) return
+        if (_state.value.status == WsStatus.CONNECTED) return
+        reconnectJob?.cancel()
+        closeSocket()
+        openSocket(attempt = 0)
+    }
+
     private fun closeSocket() {
-        generation.incrementAndGet()
-        val old = webSocket
-        webSocket = null
+        val old: WebSocket?
+        synchronized(socketLock) {
+            generation.incrementAndGet()
+            old = webSocket
+            webSocket = null
+        }
         try {
             // Cancel immediately so abandoned sockets don't hang 3-4s and trigger stale callbacks
             old?.cancel()
@@ -194,7 +206,8 @@ class HudWebSocketClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                if (stopped || myGen != generation.get() || ws !== webSocket) {
+                // Guard ONLY by generation counter (immune to callback-before-assignment race on fast LAN!)
+                if (stopped || myGen != generation.get()) {
                     runCatching { ws.cancel() }
                     return
                 }
@@ -215,7 +228,7 @@ class HudWebSocketClient(
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                if (stopped || myGen != generation.get() || ws !== webSocket) return
+                if (stopped || myGen != generation.get()) return
                 try {
                     val frame = compactDecoder.consumePacket(bytes.toByteArray()) ?: return
                     val nowNs = System.nanoTime()
@@ -228,7 +241,7 @@ class HudWebSocketClient(
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                if (stopped || myGen != generation.get() || ws !== webSocket) return
+                if (stopped || myGen != generation.get()) return
                 if (text.contains("\"mode\":\"carrot-state-v1\"")) {
                     // Hello handshake from CarrotPilot k8 port 7000 /ws/compact_state
                     return
@@ -254,9 +267,11 @@ class HudWebSocketClient(
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 // CRITICAL: Ignore stale failures from previously superseded sockets!
-                if (stopped || myGen != generation.get() || ws !== webSocket) return
+                if (stopped || myGen != generation.get()) return
                 pingJob?.cancel()
-                webSocket = null
+                synchronized(socketLock) {
+                    if (myGen == generation.get()) webSocket = null
+                }
                 _state.value = _state.value.copy(
                     status = WsStatus.DISCONNECTED,
                     rttMs = -1,
@@ -268,15 +283,24 @@ class HudWebSocketClient(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (stopped || myGen != generation.get() || ws !== webSocket) return
+                if (stopped || myGen != generation.get()) return
                 pingJob?.cancel()
-                webSocket = null
+                synchronized(socketLock) {
+                    if (myGen == generation.get()) webSocket = null
+                }
                 _state.value = _state.value.copy(status = WsStatus.DISCONNECTED, rttMs = -1, rxHz = 0f)
                 onDisconnected?.invoke()
                 scheduleReconnect(attempt + 1, myGen)
             }
         }
-        webSocket = okHttp.newWebSocket(req, listener)
+        val created = okHttp.newWebSocket(req, listener)
+        synchronized(socketLock) {
+            if (stopped || myGen != generation.get()) {
+                runCatching { created.cancel() }
+            } else {
+                webSocket = created
+            }
+        }
     }
 
     private fun dispatchIncomingFrame(frame: HudTelemetryFrame, nowNs: Long) {

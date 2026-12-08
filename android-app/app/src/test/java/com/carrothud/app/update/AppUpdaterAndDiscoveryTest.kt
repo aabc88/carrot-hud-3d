@@ -30,6 +30,13 @@ class AppUpdaterAndDiscoveryTest {
         )
         // Both Tailscale -> rejected cleanly (returns null, NEVER flips to Tailscale!)
         assertNull(CommaDiscoveryListener.pickBestLanIp("100.96.185.76", "100.96.185.76"))
+
+        // Active subnet scan order excludes self IP and covers 253 peers
+        val scan = CommaDiscoveryListener.buildSubnetScanOrder("192.168.143", "192.168.143.1")
+        assertEquals(253, scan.size)
+        assertFalse(scan.contains("192.168.143.1"))
+        assertTrue(scan.contains("192.168.143.2"))
+        assertTrue(scan.contains("192.168.143.254"))
     }
 
     @Test

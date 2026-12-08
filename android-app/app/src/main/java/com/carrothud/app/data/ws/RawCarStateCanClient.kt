@@ -19,6 +19,7 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class DecodedStockDisplayIcon(
     val zone: Int,              // 0=FF, 1=FF_ALT, 2=LF, 3=RF, 4=LR, 5=RR
@@ -71,9 +72,11 @@ class RawCarStateCanClient {
     private val _snapshot = MutableStateFlow(RawCanCarStateSnapshot())
     val snapshot: StateFlow<RawCanCarStateSnapshot> = _snapshot.asStateFlow()
 
+    private val socketLock = Any()
     @Volatile private var activeUrl: String? = null
     @Volatile private var ws: WebSocket? = null
     @Volatile private var stopped: Boolean = true
+    private val generation = AtomicLong(0L)
     private var reconnectJob: Job? = null
 
     fun startForWsUrl(wsUrl: String) {
@@ -94,17 +97,22 @@ class RawCarStateCanClient {
         activeUrl = null
         reconnectJob?.cancel()
         reconnectJob = null
-        val old = ws
-        ws = null
+        val old: WebSocket?
+        synchronized(socketLock) {
+            generation.incrementAndGet()
+            old = ws
+            ws = null
+        }
         runCatching { old?.cancel() }
     }
 
     private fun connectNow(url: String) {
         if (stopped) return
+        val myGen = generation.incrementAndGet()
         val req = Request.Builder().url(url).build()
-        ws = http.newWebSocket(req, object : WebSocketListener() {
+        val created = http.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (stopped || webSocket !== ws) return
+                if (stopped || myGen != generation.get()) return
                 val decoded = decodeEventCarState(bytes.toByteArray(), System.currentTimeMillis())
                 if (decoded != null) {
                     _snapshot.value = decoded
@@ -112,20 +120,27 @@ class RawCarStateCanClient {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!stopped && webSocket === ws && activeUrl == url) scheduleReconnect(url)
+                if (!stopped && myGen == generation.get() && activeUrl == url) scheduleReconnect(url, myGen)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!stopped && webSocket === ws && activeUrl == url) scheduleReconnect(url)
+                if (!stopped && myGen == generation.get() && activeUrl == url) scheduleReconnect(url, myGen)
             }
         })
+        synchronized(socketLock) {
+            if (stopped || myGen != generation.get()) {
+                runCatching { created.cancel() }
+            } else {
+                ws = created
+            }
+        }
     }
 
-    private fun scheduleReconnect(url: String) {
+    private fun scheduleReconnect(url: String, expectedGen: Long) {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(3_000L)
-            if (!stopped && activeUrl == url) {
+            if (!stopped && expectedGen == generation.get() && activeUrl == url) {
                 connectNow(url)
             }
         }
